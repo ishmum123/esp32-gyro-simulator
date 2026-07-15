@@ -1,0 +1,4 @@
+mujoco
+pygame
+pyserial
+numpy

@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Whoop-class micro quadcopter (drone variant of the companion rover).
+
+  Layout: quad-X. Body x = forward, y = left, z = up (MuJoCo default).
+  Four rotors at the corners of an X, ~90 mm motor-to-motor (diagonal):
+
+        (front)
+     FL +x,+y   FR +x,-y
+          \     /
+           body
+          /     \
+     RL -x,+y   RR -x,-y
+        (rear)
+
+  Mass / inertia / thrust constants (documented so the flight controller and
+  its hover-thrust math can reference the SAME numbers):
+
+    * MASS        = 0.040 kg  (~40 g whoop, battery included).
+    * WEIGHT      = 0.040 * 9.81 = 0.3924 N  -> 0.0981 N per rotor to hover.
+    * Diagonal    = 0.090 m motor-to-motor  -> rotor at 0.045 m from center,
+                    i.e. x,y offset = 0.045/sqrt(2) = 0.0318 ~ 0.032 m each.
+    * ROTOR_MAX_THRUST = 0.25 N per rotor (thrust-to-weight ~2.5, typical for
+                    a whoop, leaves control authority above hover).
+                    -> hover ctrl fraction = 0.0981 / 0.25 = 0.392  (0..1).
+    * KAPPA (yaw reaction / thrust) = 0.020 m. Each rotor's spinning prop drags
+                    the air; the body feels an equal-and-opposite yaw torque
+                    = +/- KAPPA * thrust, sign alternating CW/CCW per rotor.
+                    Diagonal pairs share a sign: (FR,RL)=+, (FL,RR)=-.
+    * Inertia (explicit <inertial>, overrides geom-inferred): point-mass-style
+                    estimate for 4 motors ~5 g at r=0.032 m plus central pack.
+                    Ixx=Iyy ~ 2.0e-5, Izz ~ 3.6e-5 kg*m^2 (Izz ~ Ixx+Iyy).
+
+  The four thrust actuators use a site "motor": gear = [Fz, Tz] means ctrl in
+  0..1 scales to a force ROTOR_MAX_THRUST along the rotor-site z (body up),
+  applied AT the rotor position (so thrust differences make roll/pitch moments
+  for free) PLUS a yaw torque +/- KAPPA*ROTOR_MAX_THRUST about z.
+
+  IMU: an "imu" site at the body center carries MuJoCo gyro + accelerometer
+  sensors = exactly what an MPU6050 reports (body angular velocity, and body-
+  frame proper acceleration = specific force, gravity reaction included). A
+  framequat sensor gives ground-truth orientation for the selftest only.
+-->
+<mujoco model="companion_quad">
+  <compiler angle="degree" coordinate="local"/>
+  <!-- 500 Hz physics = the flight controller's fixed control step. -->
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="RK4" density="1.2" viscosity="0.0"/>
+
+  <visual>
+    <global offwidth="1280" offheight="960"/>
+  </visual>
+
+  <default>
+    <geom contype="1" conaffinity="1" condim="3"/>
+  </default>
+
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4"
+             rgb2="0.25 0.35 0.45" width="300" height="300" mark="edge" markrgb="0.8 0.8 0.8"/>
+    <material name="grid" texture="grid" texrepeat="8 8" reflectance="0.1"/>
+    <material name="frame_mat" rgba="0.15 0.15 0.18 1"/>
+    <material name="rotor_ccw" rgba="0.9 0.55 0.1 0.9"/>
+    <material name="rotor_cw" rgba="0.1 0.6 0.9 0.9"/>
+  </asset>
+
+  <worldbody>
+    <light name="top" pos="0 0 3" dir="0 0 -1" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+    <light name="side" pos="2 -2 2" dir="-1 1 -1" diffuse="0.4 0.4 0.4"/>
+
+    <geom name="floor" type="plane" size="5 5 0.1" material="grid" friction="1.0 0.005 0.0001"/>
+
+    <camera name="topdown" mode="fixed" pos="0 0 4" xyaxes="1 0 0 0 1 0"/>
+
+    <!-- Quadcopter body on a free joint; spawn 0.5 m up so it can hover/land. -->
+    <body name="drone" pos="0 0 0.5">
+      <freejoint name="root"/>
+      <!-- Explicit inertia governs dynamics; decorative geoms below do not. -->
+      <inertial pos="0 0 0" mass="0.040" diaginertia="2.0e-5 2.0e-5 3.6e-5"/>
+
+      <!-- IMU pickup point (body center). -->
+      <site name="imu" pos="0 0 0" size="0.005" rgba="1 0 0 0.3"/>
+
+      <!-- Central collision/visual hull (thin plate). -->
+      <geom name="hull" type="box" size="0.020 0.020 0.006" material="frame_mat"/>
+
+      <!-- Decorative arms (visual only, no collision). -->
+      <geom name="arm_a" type="capsule" fromto="-0.032 -0.032 0  0.032 0.032 0"
+            size="0.003" material="frame_mat" contype="0" conaffinity="0"/>
+      <geom name="arm_b" type="capsule" fromto="-0.032 0.032 0  0.032 -0.032 0"
+            size="0.003" material="frame_mat" contype="0" conaffinity="0"/>
+
+      <!-- Rotor sites: thrust application points, ~1 cm above center. -->
+      <!-- FR front-right (+x,-y), CCW-reaction (+KAPPA). -->
+      <site name="rotor_fr" pos="0.032 -0.032 0.010" size="0.004" rgba="0.9 0.55 0.1 1"/>
+      <!-- FL front-left  (+x,+y), CW-reaction (-KAPPA). -->
+      <site name="rotor_fl" pos="0.032 0.032 0.010" size="0.004" rgba="0.1 0.6 0.9 1"/>
+      <!-- RL rear-left   (-x,+y), CCW-reaction (+KAPPA). -->
+      <site name="rotor_rl" pos="-0.032 0.032 0.010" size="0.004" rgba="0.9 0.55 0.1 1"/>
+      <!-- RR rear-right  (-x,-y), CW-reaction (-KAPPA). -->
+      <site name="rotor_rr" pos="-0.032 -0.032 0.010" size="0.004" rgba="0.1 0.6 0.9 1"/>
+
+      <!-- Decorative rotor disks (visual only). -->
+      <geom name="disk_fr" type="cylinder" pos="0.032 -0.032 0.010" size="0.018 0.001"
+            material="rotor_ccw" contype="0" conaffinity="0"/>
+      <geom name="disk_fl" type="cylinder" pos="0.032 0.032 0.010" size="0.018 0.001"
+            material="rotor_cw" contype="0" conaffinity="0"/>
+      <geom name="disk_rl" type="cylinder" pos="-0.032 0.032 0.010" size="0.018 0.001"
+            material="rotor_ccw" contype="0" conaffinity="0"/>
+      <geom name="disk_rr" type="cylinder" pos="-0.032 -0.032 0.010" size="0.018 0.001"
+            material="rotor_cw" contype="0" conaffinity="0"/>
+
+      <!-- Chase camera for optional rendering (not needed by selftest). -->
+      <camera name="chase" mode="fixed" pos="-0.4 0 0.15" xyaxes="0 -1 0 0.35 0 0.94"/>
+    </body>
+  </worldbody>
+
+  <!--
+    Thrust actuators. ctrl 0..1. gear = [Fx Fy Fz Tx Ty Tz] in the site frame,
+    scaled by ctrl. Fz = ROTOR_MAX_THRUST = 0.25 N. Tz = +/- KAPPA*ROTOR_MAX =
+    +/- 0.020*0.25 = +/- 0.005 N*m (yaw reaction, alternating sign).
+  -->
+  <actuator>
+    <motor name="thrust_fr" site="rotor_fr" gear="0 0 0.25 0 0  0.005" ctrlrange="0 1"/>
+    <motor name="thrust_fl" site="rotor_fl" gear="0 0 0.25 0 0 -0.005" ctrlrange="0 1"/>
+    <motor name="thrust_rl" site="rotor_rl" gear="0 0 0.25 0 0  0.005" ctrlrange="0 1"/>
+    <motor name="thrust_rr" site="rotor_rr" gear="0 0 0.25 0 0 -0.005" ctrlrange="0 1"/>
+  </actuator>
+
+  <sensor>
+    <!-- MPU6050 stand-ins (body frame), plus ground-truth quat for tests. -->
+    <gyro name="imu_gyro" site="imu"/>
+    <accelerometer name="imu_acc" site="imu"/>
+    <framequat name="imu_quat" objtype="site" objname="imu"/>
+  </sensor>
+</mujoco>
